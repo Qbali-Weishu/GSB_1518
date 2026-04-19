@@ -2,6 +2,8 @@ import sys
 import os
 import re
 import threading
+import json
+import tempfile
 from pathlib import Path
 from datetime import datetime
 from collections import defaultdict
@@ -9,7 +11,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFileDialog, QListWidget, QListWidgetItem, QLabel, QPushButton,
     QSpinBox, QLineEdit, QCheckBox, QGroupBox, QSplitter, QMessageBox,
-    QComboBox, QTabWidget, QScrollArea
+    QComboBox, QTabWidget, QScrollArea, QTextEdit
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QMutex
 from PyQt5.QtGui import QColor
@@ -23,6 +25,37 @@ from PIL.ExifTags import TAGS
 import mutagen
 
 
+class MetadataCache:
+    """元数据缓存管理器"""
+    
+    def __init__(self):
+        self._cache = {}
+        self._cache_dir = None
+        self._lock = threading.Lock()
+    
+    def set_directory(self, directory):
+        """设置当前目录，目录变化时清空缓存"""
+        with self._lock:
+            if self._cache_dir != directory:
+                self._cache_dir = directory
+                self._cache.clear()
+    
+    def get(self, filepath):
+        """获取缓存的元数据"""
+        with self._lock:
+            return self._cache.get(filepath)
+    
+    def set(self, filepath, metadata):
+        """设置元数据到缓存"""
+        with self._lock:
+            self._cache[filepath] = metadata
+    
+    def clear(self):
+        """清空缓存"""
+        with self._lock:
+            self._cache.clear()
+
+
 class RenameRule:
     def apply(self, filename, index, total_count, file_path=None):
         raise NotImplementedError
@@ -33,13 +66,30 @@ class RegexReplaceRule(RenameRule):
         self.pattern = pattern
         self.replacement = replacement
         self.flags = 0 if case_sensitive else re.IGNORECASE
+        self._is_valid = True
+        self._error_message = None
+        
+        try:
+            re.compile(pattern)
+        except re.error as e:
+            self._is_valid = False
+            self._error_message = str(e)
+    
+    def is_valid(self):
+        return self._is_valid
+    
+    def get_error(self):
+        return self._error_message
     
     def apply(self, filename, index, total_count, file_path=None):
+        if not self._is_valid:
+            return filename
+        
         name, ext = os.path.splitext(filename)
         try:
             new_name = re.sub(self.pattern, self.replacement, name, flags=self.flags)
             return new_name + ext
-        except re.error:
+        except Exception:
             return filename
 
 
@@ -62,9 +112,10 @@ class IncrementalNumberRule(RenameRule):
 
 
 class MetadataRule(RenameRule):
-    def __init__(self, source_type, format_str=None):
+    def __init__(self, source_type, format_str=None, cache=None):
         self.source_type = source_type
         self.format_str = format_str or "{date}_{original}"
+        self._cache = cache or MetadataCache()
     
     def _safe_format(self, template, **kwargs):
         """安全的字符串格式化，处理不存在的占位符"""
@@ -75,7 +126,12 @@ class MetadataRule(RenameRule):
         return template.format_map(DefaultDict(**kwargs))
     
     def _get_exif_date(self, file_path, timeout=2):
-        """带超时的 EXIF 日期读取"""
+        """带超时和缓存的 EXIF 日期读取"""
+        if self._cache:
+            cached = self._cache.get(file_path)
+            if cached is not None:
+                return cached.get('date')
+        
         result = [None]
         
         def read_exif():
@@ -100,10 +156,18 @@ class MetadataRule(RenameRule):
         thread.start()
         thread.join(timeout)
         
+        if self._cache and result[0] is not None:
+            self._cache.set(file_path, {'date': result[0], 'title': None})
+        
         return result[0]
     
     def _get_audio_metadata(self, file_path, timeout=2):
-        """带超时的音频元数据读取"""
+        """带超时和缓存的音频元数据读取"""
+        if self._cache:
+            cached = self._cache.get(file_path)
+            if cached is not None:
+                return cached.get('title')
+        
         result = [None]
         
         def read_audio():
@@ -126,6 +190,9 @@ class MetadataRule(RenameRule):
         thread.daemon = True
         thread.start()
         thread.join(timeout)
+        
+        if self._cache and result[0] is not None:
+            self._cache.set(file_path, {'date': None, 'title': result[0]})
         
         return result[0]
     
@@ -152,69 +219,231 @@ class MetadataRule(RenameRule):
                 original=name
             )
             return formatted + ext
-        except Exception as e:
-            print(f"元数据模板格式化错误: {e}")
+        except Exception:
             return filename
 
 
 class ConflictResolver:
+    """
+    冲突解决器 - 改进版
+    
+    核心原则：
+    1. 原始转换结果具有最高优先级
+    2. 不冲突的名字（在列表内和磁盘上都唯一）保持不变
+    3. 冲突时编号，但跳过已占用的名字
+    4. 检查磁盘上已存在的文件
+    """
+    
     @staticmethod
-    def resolve_all(original_names, new_names):
+    def get_disk_files(directory):
+        """获取目标目录已存在的所有文件"""
+        disk_files = set()
+        try:
+            if directory and os.path.exists(directory):
+                for item in os.listdir(directory):
+                    if os.path.isfile(os.path.join(directory, item)):
+                        disk_files.add(item)
+        except:
+            pass
+        return disk_files
+    
+    @staticmethod
+    def resolve_all(original_names, new_names, directory=None):
         """
-        批量处理所有文件名冲突 - 改进版
-        
-        核心逻辑：
-        1. 只修改那些真正与其他文件重名的文件
-        2. 保持原始新名字不变，除非它真的冲突
-        3. 对于冲突的文件，从 1 开始追加序号
+        批量处理所有文件名冲突
         
         Args:
             original_names: 原始文件名列表
             new_names: 初步转换后的新文件名列表
+            directory: 目标目录（用于检查磁盘文件）
             
         Returns:
-            解决冲突后的最终文件名列表，以及冲突信息
+            (最终文件名列表, 冲突信息列表)
         """
         name_counts = defaultdict(int)
         for name in new_names:
             name_counts[name] += 1
         
+        disk_files = ConflictResolver.get_disk_files(directory)
+        
         used_names = set()
-        counters = defaultdict(int)
-        result = []
-        conflict_indices = set()
+        locked_names = set()
+        result = [None] * len(new_names)
+        conflict_info = [None] * len(new_names)
         
         for idx, (original, new_name) in enumerate(zip(original_names, new_names)):
-            if name_counts[new_name] <= 1 and new_name not in used_names:
-                result.append(new_name)
+            is_unique_in_list = name_counts[new_name] <= 1
+            is_unique_on_disk = new_name not in disk_files
+            
+            if is_unique_in_list and (is_unique_on_disk or directory is None):
+                result[idx] = new_name
                 used_names.add(new_name)
-            else:
-                conflict_indices.add(idx)
-                name_part, ext = os.path.splitext(new_name)
+                locked_names.add(new_name)
+                conflict_info[idx] = {
+                    'index': idx,
+                    'original_name': original,
+                    'raw_new_name': new_name,
+                    'final_name': new_name,
+                    'was_conflict': False,
+                    'was_modified': False,
+                    'reason': '无冲突，保持原名'
+                }
+        
+        for idx, (original, new_name) in enumerate(zip(original_names, new_names)):
+            if result[idx] is not None:
+                continue
+            
+            is_unique_in_list = name_counts[new_name] <= 1
+            is_unique_on_disk = new_name not in disk_files
+            
+            if is_unique_in_list and new_name not in used_names:
+                if is_unique_on_disk or directory is None:
+                    result[idx] = new_name
+                    used_names.add(new_name)
+                    conflict_info[idx] = {
+                        'index': idx,
+                        'original_name': original,
+                        'raw_new_name': new_name,
+                        'final_name': new_name,
+                        'was_conflict': False,
+                        'was_modified': False,
+                        'reason': '无冲突'
+                    }
+                    continue
+            
+            name_part, ext = os.path.splitext(new_name)
+            counter = 0
+            final_name = None
+            reason = None
+            
+            if not is_unique_in_list:
+                reason = f"列表内有 {name_counts[new_name]} 个文件同名"
+            elif new_name in disk_files:
+                reason = "磁盘上已存在同名文件"
+            elif new_name in used_names:
+                reason = "已被其他文件占用"
+            
+            while True:
+                counter += 1
+                candidate = f"{name_part}_{counter}{ext}"
                 
-                while True:
-                    counters[new_name] += 1
-                    candidate = f"{name_part}_{counters[new_name]}{ext}"
-                    
-                    if candidate not in used_names:
-                        result.append(candidate)
-                        used_names.add(candidate)
-                        break
-        
-        final_conflict_info = []
-        for idx in range(len(new_names)):
-            was_conflict = idx in conflict_indices
-            was_modified = result[idx] != new_names[idx]
-            final_conflict_info.append({
+                candidate_unique_on_disk = candidate not in disk_files
+                candidate_not_used = candidate not in used_names
+                
+                if candidate_unique_on_disk and candidate_not_used:
+                    final_name = candidate
+                    used_names.add(final_name)
+                    break
+                
+                if counter > 10000:
+                    final_name = f"{name_part}_{datetime.now().strftime('%Y%m%d%H%M%S')}{ext}"
+                    used_names.add(final_name)
+                    break
+            
+            result[idx] = final_name
+            conflict_info[idx] = {
                 'index': idx,
-                'original_name': original_names[idx],
-                'raw_new_name': new_names[idx],
-                'final_name': result[idx],
-                'was_conflict': was_conflict,
-                'was_modified': was_modified
-            })
+                'original_name': original,
+                'raw_new_name': new_name,
+                'final_name': final_name,
+                'was_conflict': True,
+                'was_modified': True,
+                'reason': reason
+            }
         
-        return result, final_conflict_info
+        for idx in range(len(new_names)):
+            if conflict_info[idx] is None:
+                conflict_info[idx] = {
+                    'index': idx,
+                    'original_name': original_names[idx],
+                    'raw_new_name': new_names[idx],
+                    'final_name': result[idx],
+                    'was_conflict': False,
+                    'was_modified': result[idx] != new_names[idx],
+                    'reason': '处理完成'
+                }
+        
+        return result, conflict_info
+
+
+class RollbackManager:
+    """回滚管理器"""
+    
+    def __init__(self, log_dir=None):
+        self.log_dir = log_dir or tempfile.gettempdir()
+        self.operation_log = []
+        self.log_file = None
+    
+    def start_session(self):
+        """开始新的重命名会话"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.log_file = os.path.join(self.log_dir, f"rename_rollback_{timestamp}.log")
+        self.operation_log = []
+    
+    def log_rename(self, old_path, new_path):
+        """记录重命名操作"""
+        entry = {
+            'timestamp': datetime.now().isoformat(),
+            'operation': 'rename',
+            'old_path': old_path,
+            'new_path': new_path
+        }
+        self.operation_log.append(entry)
+        self._append_to_log_file(entry)
+    
+    def _append_to_log_file(self, entry):
+        """追加到日志文件"""
+        try:
+            if self.log_file:
+                with open(self.log_file, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps(entry, ensure_ascii=False) + '\n')
+        except:
+            pass
+    
+    def get_log_file(self):
+        """获取日志文件路径"""
+        return self.log_file
+    
+    def get_operations(self):
+        """获取所有操作记录"""
+        return self.operation_log.copy()
+    
+    def rollback(self):
+        """执行回滚"""
+        rollback_results = []
+        errors = []
+        
+        for entry in reversed(self.operation_log):
+            if entry['operation'] == 'rename':
+                old_path = entry['new_path']
+                new_path = entry['old_path']
+                
+                try:
+                    if os.path.exists(old_path):
+                        os.rename(old_path, new_path)
+                        rollback_results.append({
+                            'success': True,
+                            'from': old_path,
+                            'to': new_path
+                        })
+                    else:
+                        rollback_results.append({
+                            'success': False,
+                            'from': old_path,
+                            'to': new_path,
+                            'error': '源文件不存在'
+                        })
+                        errors.append(f"源文件不存在: {old_path}")
+                except Exception as e:
+                    rollback_results.append({
+                        'success': False,
+                        'from': old_path,
+                        'to': new_path,
+                        'error': str(e)
+                    })
+                    errors.append(f"回滚失败: {old_path} -> {new_path}: {e}")
+        
+        return rollback_results, errors
 
 
 class PreviewWorker(QThread):
@@ -222,11 +451,12 @@ class PreviewWorker(QThread):
     finished = pyqtSignal(list, list)
     error = pyqtSignal(str)
     
-    def __init__(self, files, rules, directory):
+    def __init__(self, files, rules, directory, metadata_cache=None):
         super().__init__()
         self.files = files
         self.rules = rules
         self.directory = directory
+        self._metadata_cache = metadata_cache
         self._is_cancelled = False
         self.mutex = QMutex()
     
@@ -267,7 +497,9 @@ class PreviewWorker(QThread):
         original_names = [old for old, _ in preview_results]
         raw_new_names = [new for _, new in preview_results]
         
-        resolved_names, conflict_info = ConflictResolver.resolve_all(original_names, raw_new_names)
+        resolved_names, conflict_info = ConflictResolver.resolve_all(
+            original_names, raw_new_names, self.directory
+        )
         
         final_results = []
         for idx, (old_name, _) in enumerate(preview_results):
@@ -278,8 +510,8 @@ class PreviewWorker(QThread):
 
 class RenameWorker(QThread):
     progress = pyqtSignal(int, int)
-    finished = pyqtSignal(bool, str, list)
-    rollback_needed = pyqtSignal(list)
+    finished = pyqtSignal(bool, str, str)
+    rollback_complete = pyqtSignal(str)
     
     def __init__(self, directory, rename_pairs):
         super().__init__()
@@ -287,7 +519,7 @@ class RenameWorker(QThread):
         self.rename_pairs = rename_pairs
         self._is_cancelled = False
         self.mutex = QMutex()
-        self.operation_log = []
+        self.rollback_manager = RollbackManager()
     
     def cancel(self):
         self.mutex.lock()
@@ -302,15 +534,16 @@ class RenameWorker(QThread):
     
     def run(self):
         try:
+            self.rollback_manager.start_session()
+            
             temp_names = []
             timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-            
-            self.operation_log = []
             
             for i, (old_name, new_name) in enumerate(self.rename_pairs):
                 if self.is_cancelled():
                     self._do_rollback()
-                    self.finished.emit(False, "操作已取消，已回滚", self.operation_log)
+                    log_file = self.rollback_manager.get_log_file()
+                    self.finished.emit(False, "操作已取消，已回滚", log_file)
                     return
                 
                 old_path = os.path.join(self.directory, old_name)
@@ -319,11 +552,12 @@ class RenameWorker(QThread):
                 
                 try:
                     os.rename(old_path, temp_path)
-                    self.operation_log.append(('rename', old_path, temp_path))
+                    self.rollback_manager.log_rename(old_path, temp_path)
                     temp_names.append((temp_path, os.path.join(self.directory, new_name)))
                 except Exception as e:
                     self._do_rollback()
-                    self.finished.emit(False, f"重命名失败: {str(e)}", self.operation_log)
+                    log_file = self.rollback_manager.get_log_file()
+                    self.finished.emit(False, f"重命名失败: {str(e)}", log_file)
                     return
                 
                 self.progress.emit(i + 1, len(self.rename_pairs) * 2)
@@ -331,38 +565,39 @@ class RenameWorker(QThread):
             for i, (temp_path, new_path) in enumerate(temp_names):
                 if self.is_cancelled():
                     self._do_rollback()
-                    self.finished.emit(False, "操作已取消，已回滚", self.operation_log)
+                    log_file = self.rollback_manager.get_log_file()
+                    self.finished.emit(False, "操作已取消，已回滚", log_file)
                     return
                 
                 try:
                     os.rename(temp_path, new_path)
-                    self.operation_log.append(('rename', temp_path, new_path))
+                    self.rollback_manager.log_rename(temp_path, new_path)
                 except Exception as e:
                     self._do_rollback()
-                    self.finished.emit(False, f"重命名失败: {str(e)}", self.operation_log)
+                    log_file = self.rollback_manager.get_log_file()
+                    self.finished.emit(False, f"重命名失败: {str(e)}", log_file)
                     return
                 
                 self.progress.emit(len(self.rename_pairs) + i + 1, len(self.rename_pairs) * 2)
             
-            self.finished.emit(True, f"成功重命名 {len(self.rename_pairs)} 个文件", self.operation_log)
+            log_file = self.rollback_manager.get_log_file()
+            self.finished.emit(True, f"成功重命名 {len(self.rename_pairs)} 个文件", log_file)
             
         except Exception as e:
             self._do_rollback()
-            self.finished.emit(False, f"重命名失败: {str(e)}", self.operation_log)
+            log_file = self.rollback_manager.get_log_file()
+            self.finished.emit(False, f"重命名失败: {str(e)}", log_file)
     
     def _do_rollback(self):
-        """执行回滚操作"""
-        print("正在执行回滚...")
+        """执行回滚"""
+        results, errors = self.rollback_manager.rollback()
         
-        for operation in reversed(self.operation_log):
-            if operation[0] == 'rename':
-                _, src, dst = operation
-                try:
-                    if os.path.exists(dst):
-                        os.rename(dst, src)
-                        print(f"  回滚: {dst} -> {src}")
-                except Exception as e:
-                    print(f"  回滚失败: {e}")
+        if errors:
+            log_file = self.rollback_manager.get_log_file()
+            if log_file:
+                self.rollback_complete.emit(f"回滚完成，日志文件: {log_file}\n错误: {'; '.join(errors)}")
+            else:
+                self.rollback_complete.emit(f"回滚完成\n错误: {'; '.join(errors)}")
 
 
 class FileRenameTool(QMainWindow):
@@ -379,7 +614,8 @@ class FileRenameTool(QMainWindow):
         self.active_rules = []
         self.preview_worker = None
         self.rename_worker = None
-        self.last_regex_error = None
+        self._metadata_cache = MetadataCache()
+        self._last_regex_error = None
         
         self.init_ui()
     
@@ -416,7 +652,7 @@ class FileRenameTool(QMainWindow):
         preview_header.addStretch()
         
         self.regex_error_label = CaptionLabel("", self)
-        self.regex_error_label.setStyleSheet("color: red;")
+        self.regex_error_label.setStyleSheet("color: red; font-weight: bold;")
         preview_header.addWidget(self.regex_error_label)
         preview_header.addSpacing(20)
         
@@ -602,7 +838,7 @@ class FileRenameTool(QMainWindow):
         self.metadata_format.textChanged.connect(self.on_rule_changed)
         format_layout.addWidget(self.metadata_format, 1)
         
-        format_help = CaptionLabel("提示: {date}=拍摄日期, {title}=音乐标题, {original}=原始文件名", self)
+        format_help = CaptionLabel("提示: {date}=拍摄日期, {title}=音乐标题, {original}=原始文件名 (未知占位符保持原样)", self)
         format_help.setStyleSheet("color: #666;")
         metadata_group_layout.addLayout(format_layout)
         metadata_group_layout.addWidget(format_help)
@@ -634,15 +870,28 @@ class FileRenameTool(QMainWindow):
         folder = QFileDialog.getExistingDirectory(self, "选择文件夹", "")
         if folder:
             self.directory = folder
+            self._metadata_cache.set_directory(folder)
             self.load_files()
     
     def load_files(self):
         self.files = []
         if self.directory:
-            for item in os.listdir(self.directory):
-                item_path = os.path.join(self.directory, item)
-                if os.path.isfile(item_path):
-                    self.files.append(item)
+            try:
+                for item in os.listdir(self.directory):
+                    item_path = os.path.join(self.directory, item)
+                    if os.path.isfile(item_path):
+                        self.files.append(item)
+            except Exception as e:
+                InfoBar.error(
+                    title="错误",
+                    content=f"无法读取目录: {str(e)}",
+                    orient=Qt.Horizontal,
+                    isClosable=True,
+                    position=InfoBarPosition.TOP,
+                    duration=5000,
+                    parent=self
+                )
+                return
         
         self.original_list.clear()
         self.preview_list.clear()
@@ -661,28 +910,31 @@ class FileRenameTool(QMainWindow):
         """正则表达式改变时检查语法错误"""
         pattern = self.regex_pattern.text()
         
-        if pattern and self.regex_enabled.isChecked():
-            try:
-                re.compile(pattern)
-                self.regex_error_label.setText("")
-                self.last_regex_error = None
-            except re.error as e:
-                error_msg = f"正则表达式错误: {str(e)}"
-                self.regex_error_label.setText(error_msg)
-                self.last_regex_error = error_msg
-                InfoBar.warning(
-                    title="正则表达式错误",
-                    content=str(e),
-                    orient=Qt.Horizontal,
-                    isClosable=True,
-                    position=InfoBarPosition.TOP,
-                    duration=3000,
-                    parent=self
-                )
-                return
-        else:
+        if not pattern:
             self.regex_error_label.setText("")
-            self.last_regex_error = None
+            self._last_regex_error = None
+            self.on_rule_changed()
+            return
+        
+        try:
+            re.compile(pattern)
+            self.regex_error_label.setText("")
+            self._last_regex_error = None
+        except re.error as e:
+            error_msg = f"正则表达式错误: {str(e)}"
+            self.regex_error_label.setText(error_msg)
+            self._last_regex_error = error_msg
+            
+            InfoBar.warning(
+                title="正则表达式错误",
+                content=str(e),
+                orient=Qt.Horizontal,
+                isClosable=True,
+                position=InfoBarPosition.TOP,
+                duration=3000,
+                parent=self
+            )
+            return
         
         self.on_rule_changed()
     
@@ -696,16 +948,24 @@ class FileRenameTool(QMainWindow):
         if self.regex_enabled.isChecked():
             pattern = self.regex_pattern.text()
             if pattern:
-                try:
-                    re.compile(pattern)
-                    rule = RegexReplaceRule(
-                        pattern,
-                        self.regex_replacement.text(),
-                        self.regex_case_sensitive.isChecked()
+                rule = RegexReplaceRule(
+                    pattern,
+                    self.regex_replacement.text(),
+                    self.regex_case_sensitive.isChecked()
+                )
+                
+                if not rule.is_valid():
+                    InfoBar.error(
+                        title="正则表达式无效",
+                        content=f"错误: {rule.get_error()}\n该规则将被忽略",
+                        orient=Qt.Horizontal,
+                        isClosable=True,
+                        position=InfoBarPosition.TOP,
+                        duration=3000,
+                        parent=self
                     )
+                else:
                     rules.append(rule)
-                except re.error:
-                    pass
         
         if self.number_enabled.isChecked():
             position_map = {"后缀": "suffix", "前缀": "prefix"}
@@ -721,7 +981,8 @@ class FileRenameTool(QMainWindow):
             source_map = {"照片拍摄日期": "photo_date", "音乐标题": "music_title"}
             rule = MetadataRule(
                 source_type=source_map.get(self.metadata_source.currentText(), "photo_date"),
-                format_str=self.metadata_format.text()
+                format_str=self.metadata_format.text(),
+                cache=self._metadata_cache
             )
             rules.append(rule)
         
@@ -738,7 +999,9 @@ class FileRenameTool(QMainWindow):
             self.preview_worker.cancel()
             self.preview_worker.wait()
         
-        self.preview_worker = PreviewWorker(self.files, rules, self.directory)
+        self.preview_worker = PreviewWorker(
+            self.files, rules, self.directory, self._metadata_cache
+        )
         self.preview_worker.progress.connect(self.on_preview_progress)
         self.preview_worker.finished.connect(self.on_preview_finished)
         self.preview_worker.start()
@@ -764,9 +1027,12 @@ class FileRenameTool(QMainWindow):
                 item.setForeground(QColor(0, 120, 215))
                 modified_count += 1
             
-            if info['was_conflict'] or info['was_modified'] and info['final_name'] != info['raw_new_name']:
+            if info['was_conflict']:
                 item.setBackground(QColor(255, 240, 240))
                 conflict_count += 1
+            
+            if info['reason']:
+                item.setToolTip(info['reason'])
             
             self.preview_list.addItem(item)
         
@@ -784,11 +1050,37 @@ class FileRenameTool(QMainWindow):
         if not self.preview_results:
             return
         
+        conflicts_on_disk = []
+        for info in self.conflict_info:
+            if info['was_conflict'] and "磁盘上已存在" in (info.get('reason') or ''):
+                conflicts_on_disk.append(info['raw_new_name'])
+        
+        if conflicts_on_disk:
+            unique_conflicts = list(set(conflicts_on_disk))[:5]
+            conflict_msg = f"检测到 {len(conflicts_on_disk)} 个文件与磁盘现有文件冲突:\n"
+            conflict_msg += "\n".join(f"  - {name}" for name in unique_conflicts)
+            if len(unique_conflicts) < len(conflicts_on_disk):
+                conflict_msg += f"\n  ... 还有 {len(conflicts_on_disk) - len(unique_conflicts)} 个"
+            conflict_msg += "\n\n这些文件将被自动重命名（追加序号）"
+            
+            reply = QMessageBox.question(
+                self, "磁盘文件冲突",
+                conflict_msg,
+                QMessageBox.Ok | QMessageBox.Cancel,
+                QMessageBox.Cancel
+            )
+            
+            if reply != QMessageBox.Ok:
+                return
+        
         reply = QMessageBox.question(
             self, "确认重命名",
             f"确定要重命名文件吗？\n\n"
             f"总文件数: {len(self.preview_results)}\n"
-            f"支持中途取消和自动回滚",
+            f"将修改: {sum(1 for info in self.conflict_info if info['was_modified'])} 个文件\n"
+            f"冲突数: {sum(1 for info in self.conflict_info if info['was_conflict'])}\n\n"
+            f"支持中途取消和自动回滚\n"
+            f"操作日志将保存到临时文件",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No
         )
@@ -820,6 +1112,7 @@ class FileRenameTool(QMainWindow):
         self.rename_worker = RenameWorker(self.directory, rename_pairs)
         self.rename_worker.progress.connect(self.on_rename_progress)
         self.rename_worker.finished.connect(self.on_rename_finished)
+        self.rename_worker.rollback_complete.connect(self.on_rollback_message)
         self.rename_worker.start()
         
         self.execute_btn.setEnabled(False)
@@ -840,18 +1133,34 @@ class FileRenameTool(QMainWindow):
                 parent=self
             )
     
+    def on_rollback_message(self, message):
+        """回滚消息处理"""
+        InfoBar.warning(
+            title="回滚完成",
+            content=message,
+            orient=Qt.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP,
+            duration=10000,
+            parent=self
+        )
+    
     def on_rename_progress(self, current, total):
         if total > 0:
             percent = (current / total) * 100
             self.file_count_label.setText(f"正在重命名... {current}/{total} ({percent:.1f}%)")
     
-    def on_rename_finished(self, success, message, operation_log):
+    def on_rename_finished(self, success, message, log_file):
         self.execute_btn.setEnabled(True)
         self.execute_btn.setText("执行重命名")
         self.execute_btn.clicked.disconnect()
         self.execute_btn.clicked.connect(self.execute_rename)
         
         if success:
+            full_message = message
+            if log_file:
+                full_message += f"\n日志文件: {log_file}"
+            
             InfoBar.success(
                 title="成功",
                 content=message,
@@ -861,17 +1170,28 @@ class FileRenameTool(QMainWindow):
                 duration=3000,
                 parent=self
             )
+            
+            if log_file:
+                print(f"操作日志: {log_file}")
+            
             self.load_files()
         else:
+            full_message = message
+            if log_file:
+                full_message += f"\n日志文件: {log_file}"
+            
             InfoBar.error(
                 title="错误",
-                content=message,
+                content=full_message,
                 orient=Qt.Horizontal,
                 isClosable=True,
                 position=InfoBarPosition.TOP,
-                duration=5000,
+                duration=10000,
                 parent=self
             )
+            
+            if log_file:
+                print(f"操作日志: {log_file}")
 
 
 def main():
