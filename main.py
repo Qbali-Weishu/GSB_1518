@@ -225,27 +225,43 @@ class MetadataRule(RenameRule):
 
 class ConflictResolver:
     """
-    冲突解决器 - 改进版
+    冲突解决器 - 最终版
     
     核心原则：
     1. 原始转换结果具有最高优先级
     2. 不冲突的名字（在列表内和磁盘上都唯一）保持不变
     3. 冲突时编号，但跳过已占用的名字
-    4. 检查磁盘上已存在的文件
+    4. 检查磁盘上已存在的文件，但排除原始文件列表（因为它们会被重命名）
+    
+    关键修正：
+    - 原始文件列表中的文件会被重命名，它们不会保持原名
+    - 所以不应该把原始文件列表中的文件当成"磁盘已存在"的冲突
+    - 真正的磁盘冲突 = 磁盘上所有文件 - 原始文件列表
     """
     
     @staticmethod
-    def get_disk_files(directory):
-        """获取目标目录已存在的所有文件"""
-        disk_files = set()
+    def get_external_disk_files(directory, original_files_set):
+        """
+        获取目标目录中除了原始文件列表之外的所有文件
+        因为原始文件会被重命名，它们不应该被视为冲突
+        
+        Args:
+            directory: 目标目录
+            original_files_set: 原始文件名集合（这些会被重命名）
+            
+        Returns:
+            真正可能冲突的外部文件集合
+        """
+        external_files = set()
         try:
             if directory and os.path.exists(directory):
                 for item in os.listdir(directory):
                     if os.path.isfile(os.path.join(directory, item)):
-                        disk_files.add(item)
+                        if item not in original_files_set:
+                            external_files.add(item)
         except:
             pass
-        return disk_files
+        return external_files
     
     @staticmethod
     def resolve_all(original_names, new_names, directory=None):
@@ -264,21 +280,20 @@ class ConflictResolver:
         for name in new_names:
             name_counts[name] += 1
         
-        disk_files = ConflictResolver.get_disk_files(directory)
+        original_files_set = set(original_names)
+        external_disk_files = ConflictResolver.get_external_disk_files(directory, original_files_set)
         
         used_names = set()
-        locked_names = set()
         result = [None] * len(new_names)
         conflict_info = [None] * len(new_names)
         
         for idx, (original, new_name) in enumerate(zip(original_names, new_names)):
             is_unique_in_list = name_counts[new_name] <= 1
-            is_unique_on_disk = new_name not in disk_files
+            is_unique_on_disk = new_name not in external_disk_files
             
             if is_unique_in_list and (is_unique_on_disk or directory is None):
                 result[idx] = new_name
                 used_names.add(new_name)
-                locked_names.add(new_name)
                 conflict_info[idx] = {
                     'index': idx,
                     'original_name': original,
@@ -294,7 +309,7 @@ class ConflictResolver:
                 continue
             
             is_unique_in_list = name_counts[new_name] <= 1
-            is_unique_on_disk = new_name not in disk_files
+            is_unique_on_disk = new_name not in external_disk_files
             
             if is_unique_in_list and new_name not in used_names:
                 if is_unique_on_disk or directory is None:
@@ -318,8 +333,8 @@ class ConflictResolver:
             
             if not is_unique_in_list:
                 reason = f"列表内有 {name_counts[new_name]} 个文件同名"
-            elif new_name in disk_files:
-                reason = "磁盘上已存在同名文件"
+            elif new_name in external_disk_files:
+                reason = "磁盘上已存在同名文件（外部文件）"
             elif new_name in used_names:
                 reason = "已被其他文件占用"
             
@@ -327,7 +342,7 @@ class ConflictResolver:
                 counter += 1
                 candidate = f"{name_part}_{counter}{ext}"
                 
-                candidate_unique_on_disk = candidate not in disk_files
+                candidate_unique_on_disk = candidate not in external_disk_files
                 candidate_not_used = candidate not in used_names
                 
                 if candidate_unique_on_disk and candidate_not_used:

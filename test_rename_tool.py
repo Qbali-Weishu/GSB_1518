@@ -245,7 +245,12 @@ def test_conflict_resolver():
 
 
 def test_disk_file_check():
-    """测试磁盘文件检查功能"""
+    """测试磁盘文件检查功能
+    
+    关键测试点：
+    1. 原始文件列表中的文件不应该被视为"磁盘已存在"的冲突
+    2. 只有那些不在原始文件列表中的外部文件才是真正的冲突
+    """
     print("\n" + "="*60)
     print("测试磁盘文件检查功能")
     print("="*60)
@@ -253,63 +258,128 @@ def test_disk_file_check():
     test_dir = tempfile.mkdtemp(prefix="disk_test_")
     
     try:
-        existing_file = "already_exists.txt"
-        with open(os.path.join(test_dir, existing_file), 'wb') as f:
-            f.write(b'x')
+        all_passed = True
         
-        print(f"\n测试场景1: 列表内冲突优先于磁盘冲突")
-        print(f"  磁盘已有文件: {existing_file}")
-        original_names_1 = ["file1.txt", "file2.txt", "file3.txt"]
-        new_names_1 = ["already_exists.txt", "new_file.txt", "already_exists.txt"]
-        print(f"  原始文件名: {original_names_1}")
+        print(f"\n{'='*50}")
+        print(f"测试场景1: 原始文件不应该被视为磁盘冲突 (关键修复验证)")
+        print(f"{'='*50}")
+        print(f"\n  场景描述:")
+        print(f"    - 磁盘上有: photo_001.jpg, photo_002.jpg, other.jpg (原始文件)")
+        print(f"    - 规则转换后: photo.jpg, photo.jpg, photo.jpg")
+        print(f"    - 原始文件会被重命名，所以它们不应该被视为冲突")
+        print(f"    - 只有列表内的冲突需要处理")
+        
+        original_files_1 = ["photo_001.jpg", "photo_002.jpg", "other.jpg"]
+        for f in original_files_1:
+            with open(os.path.join(test_dir, f), 'wb') as fp:
+                fp.write(b'x')
+        
+        new_names_1 = ["photo.jpg", "photo.jpg", "photo.jpg"]
+        
+        print(f"\n  原始文件名: {original_files_1}")
         print(f"  规则转换后: {new_names_1}")
+        print(f"  磁盘文件: {os.listdir(test_dir)}")
         
         resolved_1, conflict_info_1 = ConflictResolver.resolve_all(
-            original_names_1, new_names_1, directory=test_dir
+            original_files_1, new_names_1, directory=test_dir
         )
         
         print(f"  实际结果: {resolved_1}")
         
+        print(f"\n  详细信息:")
         for info in conflict_info_1:
             status = "✓" if not info['was_conflict'] else "✗"
-            print(f"    {status} {info['original_name']} -> {info['raw_new_name']} -> {info['final_name']}")
+            modified = "(修改)" if info['was_modified'] else ""
+            print(f"    {status} {info['original_name']} -> {info['raw_new_name']} -> {info['final_name']} "
+                  f"冲突={info['was_conflict']} 修改={info['was_modified']} {modified}")
             if info['reason']:
                 print(f"        原因: {info['reason']}")
         
-        print(f"\n测试场景2: 列表内唯一但磁盘已存在 (真正的磁盘冲突)")
-        original_names_2 = ["test_file.txt", "another_file.txt"]
-        new_names_2 = ["already_exists.txt", "brand_new.txt"]
-        print(f"  原始文件名: {original_names_2}")
-        print(f"  规则转换后: {new_names_2}")
+        disk_conflict_reasons = [info for info in conflict_info_1 
+                                if info['was_conflict'] and "磁盘上已存在" in (info.get('reason') or '')]
         
-        resolved_2, conflict_info_2 = ConflictResolver.resolve_all(
-            original_names_2, new_names_2, directory=test_dir
-        )
+        if len(disk_conflict_reasons) > 0:
+            print(f"\n  ✗ 错误: 原始文件被误判为磁盘冲突！")
+            print(f"    被误判的文件: {[info['original_name'] for info in disk_conflict_reasons]}")
+            all_passed = False
+        else:
+            print(f"\n  ✓ 正确: 原始文件没有被误判为磁盘冲突")
         
-        print(f"  实际结果: {resolved_2}")
+        expected_1 = ["photo_1.jpg", "photo_2.jpg", "photo_3.jpg"]
+        if resolved_1 == expected_1:
+            print(f"  ✓ 结果正确: {resolved_1}")
+        else:
+            print(f"  ✗ 结果错误: 期望 {expected_1}, 实际 {resolved_1}")
+            all_passed = False
         
-        for info in conflict_info_2:
-            status = "✓" if not info['was_conflict'] else "✗"
-            print(f"    {status} {info['original_name']} -> {info['raw_new_name']} -> {info['final_name']}")
-            if info['reason']:
-                print(f"        原因: {info['reason']}")
+        print(f"\n{'='*50}")
+        print(f"测试场景2: 真正的外部磁盘冲突应该被检测到")
+        print(f"{'='*50}")
+        print(f"\n  场景描述:")
+        print(f"    - 原始文件: file1.txt, file2.txt")
+        print(f"    - 磁盘上还有: external_file.txt (不在原始文件列表中)")
+        print(f"    - 规则转换后: external_file.txt, new_file.txt")
+        print(f"    - 这时候 external_file.txt 是真正的外部冲突")
         
-        disk_conflicts = [info for info in conflict_info_2 if info['was_conflict'] and "磁盘上已存在" in (info.get('reason') or '')]
-        print(f"\n  检测到的磁盘冲突数: {len(disk_conflicts)}")
+        test_dir_2 = tempfile.mkdtemp(prefix="disk_test2_")
         
-        test_file_info = [info for info in conflict_info_2 if info['original_name'] == 'test_file.txt']
-        if test_file_info:
-            info = test_file_info[0]
-            if info['was_conflict'] and "磁盘上已存在" in (info.get('reason') or ''):
-                print("  ✓ 磁盘文件检查功能正常 - 正确检测到磁盘冲突")
-                return True
-            elif info['was_conflict']:
-                print(f"  ⚠ 检测到冲突但原因不同: {info['reason']}")
-                print("  这可能是因为测试目录有其他文件，请检查")
-                return True
+        try:
+            original_files_2 = ["file1.txt", "file2.txt"]
+            for f in original_files_2:
+                with open(os.path.join(test_dir_2, f), 'wb') as fp:
+                    fp.write(b'x')
+            
+            external_file = "external_file.txt"
+            with open(os.path.join(test_dir_2, external_file), 'wb') as fp:
+                fp.write(b'x')
+            
+            new_names_2 = ["external_file.txt", "new_file.txt"]
+            
+            print(f"\n  原始文件名: {original_files_2}")
+            print(f"  外部文件: {external_file}")
+            print(f"  规则转换后: {new_names_2}")
+            print(f"  磁盘文件: {os.listdir(test_dir_2)}")
+            
+            resolved_2, conflict_info_2 = ConflictResolver.resolve_all(
+                original_files_2, new_names_2, directory=test_dir_2
+            )
+            
+            print(f"  实际结果: {resolved_2}")
+            
+            print(f"\n  详细信息:")
+            for info in conflict_info_2:
+                status = "✓" if not info['was_conflict'] else "✗"
+                print(f"    {status} {info['original_name']} -> {info['raw_new_name']} -> {info['final_name']}")
+                if info['reason']:
+                    print(f"        原因: {info['reason']}")
+            
+            file1_info = [info for info in conflict_info_2 if info['original_name'] == 'file1.txt'][0]
+            
+            if file1_info['was_conflict'] and "外部文件" in (file1_info.get('reason') or ''):
+                print(f"\n  ✓ 正确: 检测到外部文件冲突")
+            elif file1_info['was_conflict']:
+                print(f"\n  ⚠ 检测到冲突但原因不同: {file1_info['reason']}")
+            else:
+                print(f"\n  ✗ 错误: 未能检测到外部文件冲突！")
+                all_passed = False
+            
+            if file1_info['final_name'] != 'external_file.txt':
+                print(f"  ✓ 正确: file1.txt 被重命名为 {file1_info['final_name']} 以避免冲突")
+            else:
+                print(f"  ✗ 错误: file1.txt 没有被重命名来避免冲突")
+                all_passed = False
+                
+        finally:
+            shutil.rmtree(test_dir_2)
         
-        print("  ✗ 未能正确检测到磁盘文件冲突")
-        return False
+        print(f"\n{'='*50}")
+        if all_passed:
+            print("  ✓ 所有磁盘文件检查测试通过！")
+        else:
+            print("  ✗ 部分测试失败")
+        print(f"{'='*50}")
+        
+        return all_passed
             
     finally:
         shutil.rmtree(test_dir)
