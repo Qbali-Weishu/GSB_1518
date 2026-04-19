@@ -13,6 +13,7 @@ import time
 import tempfile
 import shutil
 from pathlib import Path
+from collections import defaultdict
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -25,7 +26,7 @@ from main import (
 
 def create_test_files(directory, count=10000, create_conflicts=True):
     """
-    创建测试文件
+    创建各种类型的测试文件
     
     Args:
         directory: 目标目录
@@ -34,46 +35,82 @@ def create_test_files(directory, count=10000, create_conflicts=True):
     """
     os.makedirs(directory, exist_ok=True)
     
+    extensions = [
+        '.txt', '.jpg', '.png', '.gif', '.bmp',
+        '.mp3', '.mp4', '.avi', '.mkv',
+        '.doc', '.docx', '.pdf', '.xls', '.xlsx',
+        '.py', '.js', '.java', '.cpp', '.h',
+        '.zip', '.rar', '.7z', '.tar', '.gz'
+    ]
+    
+    filename_patterns = [
+        'file_{:05d}',
+        'photo_{:05d}',
+        'image_{:05d}',
+        'song_{:05d}',
+        'video_{:05d}',
+        'doc_{:05d}',
+        'data_{:05d}'
+    ]
+    
+    print(f"\n{'='*60}")
     print(f"正在创建 {count} 个测试文件...")
+    print(f"{'='*60}\n")
+    
     start_time = time.time()
     
     for i in range(count):
-        filename = f"file_{i:05d}.txt"
+        pattern = filename_patterns[i % len(filename_patterns)]
+        ext = extensions[i % len(extensions)]
+        filename = pattern.format(i) + ext
+        
         filepath = os.path.join(directory, filename)
         with open(filepath, 'wb') as f:
             f.write(b'x')
         
-        if i % 1000 == 0 and i > 0:
+        if (i + 1) % 1000 == 0:
             elapsed = time.time() - start_time
-            print(f"  已创建 {i}/{count} 个文件，耗时 {elapsed:.2f}秒")
+            remaining = (elapsed / (i + 1)) * (count - i - 1)
+            print(f"  进度: {i+1}/{count} ({(i+1)/count*100:.1f}%) - "
+                  f"已耗时 {elapsed:.2f}秒, 预计剩余 {remaining:.2f}秒")
     
     if create_conflicts:
-        print("\n正在创建会产生冲突的测试文件...")
-        conflict_files = [
-            "conflict_test_001.txt",
-            "conflict_test_002.txt",
-            "conflict_test_003.txt",
-        ]
-        for filename in conflict_files:
+        print("\n正在创建会产生重名冲突的测试文件...")
+        
+        for i in range(10):
+            filename = f"conflict_test_{i:02d}.txt"
             filepath = os.path.join(directory, filename)
             with open(filepath, 'wb') as f:
                 f.write(b'x')
         
-        extra_files = [
-            "photo_20230101.jpg",
-            "photo_20230102.jpg",
-            "song_artist_title.mp3",
-        ]
-        for filename in extra_files:
+        for i in range(5):
+            filename = f"same_name_{i:02d}.jpg"
             filepath = os.path.join(directory, filename)
             with open(filepath, 'wb') as f:
                 f.write(b'x')
     
     elapsed = time.time() - start_time
     total_files = len(os.listdir(directory))
-    print(f"\n完成！共创建 {total_files} 个文件，总耗时 {elapsed:.2f}秒")
-    print(f"每个文件大小: 1 字节")
-    print(f"测试目录: {directory}")
+    
+    print(f"\n{'='*60}")
+    print(f"创建完成！")
+    print(f"{'='*60}")
+    print(f"  总文件数: {total_files} 个")
+    print(f"  总耗时: {elapsed:.2f} 秒")
+    print(f"  平均速度: {total_files/elapsed:.1f} 文件/秒")
+    print(f"  每个文件大小: 1 字节")
+    print(f"  测试目录: {os.path.abspath(directory)}")
+    print(f"{'='*60}\n")
+    
+    print("文件类型分布示例:")
+    ext_count = {}
+    for f in os.listdir(directory):
+        _, ext = os.path.splitext(f)
+        ext = ext.lower()
+        ext_count[ext] = ext_count.get(ext, 0) + 1
+    
+    for ext, count in sorted(ext_count.items(), key=lambda x: x[1], reverse=True)[:10]:
+        print(f"  {ext}: {count} 个")
     
     return total_files
 
@@ -110,7 +147,7 @@ def test_conflict_resolver():
             "expected": ["photo_1.jpg", "photo_2.jpg", "photo.png"]
         },
         {
-            "name": "混合冲突",
+            "name": "混合冲突 - 原始序号文件会被正确处理",
             "original_names": ["file1.txt", "file2.txt", "file3.txt", "file4.txt"],
             "new_names": ["output.txt", "output.txt", "output_1.txt", "final.txt"],
             "expected": ["output_1.txt", "output_2.txt", "output_1_1.txt", "final.txt"]
@@ -120,6 +157,25 @@ def test_conflict_resolver():
             "original_names": ["a.txt", "b.txt", "c.txt"],
             "new_names": ["file.txt", "file_1.txt", "file.txt"],
             "expected": ["file_1.txt", "file_1_1.txt", "file_2.txt"]
+        },
+        {
+            "name": "原始文件名已有序号后缀 - 应该保持不变除非冲突",
+            "original_names": ["photo_001.jpg", "photo_002.jpg", "other.jpg"],
+            "new_names": ["photo_001.jpg", "photo_002.jpg", "photo.jpg"],
+            "expected": ["photo_001.jpg", "photo_002.jpg", "photo.jpg"]
+        },
+        {
+            "name": "原始文件名有序号但发生冲突",
+            "original_names": ["img_1.jpg", "img_2.jpg", "img_3.jpg"],
+            "new_names": ["image.jpg", "image.jpg", "image.jpg"],
+            "expected": ["image_1.jpg", "image_2.jpg", "image_3.jpg"]
+        },
+        {
+            "name": "冲突信息测试",
+            "original_names": ["a.txt", "b.txt", "c.txt"],
+            "new_names": ["same.txt", "same.txt", "unique.txt"],
+            "expected": ["same_1.txt", "same_2.txt", "unique.txt"],
+            "expected_conflict_indices": [0, 1]
         }
     ]
     
@@ -128,20 +184,38 @@ def test_conflict_resolver():
     for test_case in test_cases:
         print(f"\n测试用例: {test_case['name']}")
         print(f"  原始文件名: {test_case['original_names']}")
+        print(f"  规则转换后: {test_case['new_names']}")
         print(f"  期望结果: {test_case['expected']}")
         
-        resolved = ConflictResolver.resolve_all(
+        resolved, conflict_info = ConflictResolver.resolve_all(
             test_case['original_names'],
             test_case['new_names']
         )
         
-        print(f"  实际结果: {resolved}")
+        actual_names = resolved
+        print(f"  实际结果: {actual_names}")
         
-        if resolved == test_case['expected']:
-            print("  ✓ 通过")
+        if actual_names == test_case['expected']:
+            print("  ✓ 结果正确")
         else:
-            print("  ✗ 失败")
+            print("  ✗ 结果错误")
             all_passed = False
+        
+        if 'expected_conflict_indices' in test_case:
+            actual_conflict_indices = [info['index'] for info in conflict_info if info['was_conflict']]
+            expected_conflict = test_case['expected_conflict_indices']
+            print(f"  期望冲突索引: {expected_conflict}")
+            print(f"  实际冲突索引: {actual_conflict_indices}")
+            
+            if set(actual_conflict_indices) == set(expected_conflict):
+                print("  ✓ 冲突信息正确")
+            else:
+                print("  ✗ 冲突信息错误")
+                all_passed = False
+        
+        for info in conflict_info:
+            print(f"    索引 {info['index']}: {info['original_name']} -> {info['raw_new_name']} -> {info['final_name']}, "
+                  f"冲突={info['was_conflict']}, 修改={info['was_modified']}")
     
     print("\n" + "-"*60)
     if all_passed:
@@ -187,6 +261,13 @@ def test_regex_rule():
             "replacement": "",
             "filenames": ["prefix_file1.txt", "prefix_file2.txt", "no_prefix.txt"],
             "expected": ["file1.txt", "file2.txt", "no_prefix.txt"]
+        },
+        {
+            "name": "无效正则表达式应该返回原文件名",
+            "pattern": r"[invalid",
+            "replacement": "test",
+            "filenames": ["file1.txt", "file2.txt"],
+            "expected": ["file1.txt", "file2.txt"]
         }
     ]
     
@@ -298,6 +379,75 @@ def test_incremental_number_rule():
     return all_passed
 
 
+def test_metadata_template():
+    """测试元数据模板的安全格式化"""
+    print("\n" + "="*60)
+    print("测试元数据模板安全格式化")
+    print("="*60)
+    
+    rule = MetadataRule('photo_date', '{date}_{title}_{original}')
+    
+    test_cases = [
+        {
+            "name": "所有占位符都有值",
+            "template": "{date}_{title}_{original}",
+            "date": "20230101",
+            "title": "MySong",
+            "original": "photo001",
+            "expected": "20230101_MySong_photo001"
+        },
+        {
+            "name": "部分占位符为空",
+            "template": "{date}_{title}_{original}",
+            "date": "",
+            "title": "",
+            "original": "photo001",
+            "expected": "__photo001"
+        },
+        {
+            "name": "未知占位符应该保持原样",
+            "template": "{date}_{unknown}_{original}",
+            "date": "20230101",
+            "title": "",
+            "original": "photo001",
+            "expected": "20230101_{unknown}_photo001"
+        },
+        {
+            "name": "只使用部分占位符",
+            "template": "IMG_{date}",
+            "date": "20231225",
+            "title": "",
+            "original": "test",
+            "expected": "IMG_20231225"
+        }
+    ]
+    
+    all_passed = True
+    
+    for test_case in test_cases:
+        print(f"\n测试用例: {test_case['name']}")
+        print(f"  模板: {test_case['template']}")
+        
+        rule.format_str = test_case['template']
+        result = rule._safe_format(
+            test_case['template'],
+            date=test_case['date'],
+            title=test_case['title'],
+            original=test_case['original']
+        )
+        
+        print(f"  期望: {test_case['expected']}")
+        print(f"  实际: {result}")
+        
+        if result == test_case['expected']:
+            print("  ✓ 通过")
+        else:
+            print("  ✗ 失败")
+            all_passed = False
+    
+    return all_passed
+
+
 def test_performance(file_count=10000):
     """性能测试"""
     print("\n" + "="*60)
@@ -345,11 +495,10 @@ def test_performance(file_count=10000):
         print("\n测试冲突处理算法性能...")
         start = time.time()
         
-        new_names = [f"result_{i % 100}.txt" for i in range(file_count)]
-        resolved = []
-        for idx in range(file_count):
-            resolved_name = ConflictResolver.resolve(files[idx], new_names, idx)
-            resolved.append(resolved_name)
+        raw_new_names = [f"result_{i % 100}.txt" for i in range(file_count)]
+        original_names = files
+        
+        resolved, conflict_info = ConflictResolver.resolve_all(original_names, raw_new_names)
         
         conflict_time = time.time() - start
         print(f"冲突处理 {file_count} 个文件: {conflict_time:.2f} 秒")
@@ -406,6 +555,9 @@ def main():
             all_passed = False
         
         if not test_incremental_number_rule():
+            all_passed = False
+        
+        if not test_metadata_template():
             all_passed = False
     
     if args.performance:
